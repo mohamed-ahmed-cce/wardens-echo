@@ -1,0 +1,62 @@
+html, body {
+  margin: 0;
+  height: 100%;
+  background: #0b0b10;
+  overflow: hidden;
+}
+body {
+  display: flex;
+  width: 100vw;
+  height: 100vh;
+}
+#root {
+  display: none;
+}
+#game {
+  flex: 1;
+  min-width: 0;
+  height: 100vh;
+}
+#dm-panel {
+  width: 280px;
+  height: 100vh;
+  background: #12121b;
+  color: #e2e2ee;
+  border-left: 1px solid #2e2e42;
+  padding: 12px;
+  font-family: monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  box-sizing: border-box;
+  overflow-y: auto;
+}
+.dm-title {
+  font-weight: 700;
+  font-size: 13px;
+  margin-bottom: 10px;
+  color: #c8b6ff;
+}
+.dm-section {
+  border-top: 1px solid #2e2e42;
+  padding-top: 10px;
+  margin-top: 10px;
+}
+.dm-section-title {
+  font-weight: 700;
+  font-size: 11px;
+  text-transform: uppercase;
+  color: #8fd3ff;
+  margin-bottom: 8px;
+}
+.dm-row {
+  margin-bottom: 10px;
+}
+.dm-label {
+  color: #9094ad;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+.dm-value {
+  margin-top: 2px;
+  white-space: pre-wrap;
+}

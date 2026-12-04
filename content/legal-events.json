@@ -1,0 +1,40 @@
+{
+  "events": [
+    {
+      "id": "standard-descent",
+      "description": "No room modifier; enemies act with baseline room behavior.",
+      "effect": {
+        "type": "none"
+      },
+      "narrationTemplate": "The stones settle in quiet watchfulness. Step into the next chamber as you are."
+    },
+    {
+      "id": "reinforce-guardians",
+      "description": "Chasers in the next room gain +10 max HP and reduced knockback.",
+      "effect": {
+        "type": "reinforce-guardians",
+        "chaserHpBonus": 10,
+        "chaserKnockback": 18
+      },
+      "narrationTemplate": "Your relentless blades echo ahead. The next chamber's vanguard braces to hold the line."
+    },
+    {
+      "id": "sharpen-echoes",
+      "description": "Enemies in the next room deal +3 damage.",
+      "effect": {
+        "type": "sharpen-echoes",
+        "damageBonus": 3
+      },
+      "narrationTemplate": "The dungeon remembers every wound you carry. Its echoes strike harder in the hall ahead."
+    },
+    {
+      "id": "silence-menders",
+      "description": "Support healers in the next room heal for 3 less HP (minimum 2 HP).",
+      "effect": {
+        "type": "silence-menders",
+        "supportHealReduction": 3
+      },
+      "narrationTemplate": "The restorative pulse dims in this chamber. Even the menders struggle to knit what breaks."
+    }
+  ]
+}
