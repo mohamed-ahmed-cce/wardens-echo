@@ -4,7 +4,11 @@ import { EffectsManager, preloadEffects } from "./effects";
 import { RoomDecorManager } from "./roomDecor";
 import { updateGameUi } from "./ui";
 
-const socket = io("http://localhost:3001");
+const SERVER_URL =
+  (import.meta.env.VITE_SERVER_URL as string | undefined)
+    ?.trim()
+    .replace(/\/+$/, "") || "http://localhost:3001";
+const socket = io(SERVER_URL);
 
 type PlayerState = {
   slot?: number;

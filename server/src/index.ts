@@ -14,10 +14,17 @@ import {
   requestDungeonMasterDecision,
 } from "./dungeon-master";
 
+const CLIENT_ORIGIN =
+  process.env.CLIENT_ORIGIN?.trim().replace(/\/+$/, "") ||
+  "http://localhost:5173";
+
 const app = express();
-app.use(cors());
+app.use(cors({ origin: CLIENT_ORIGIN }));
+app.get("/health", (_req, res) => {
+  res.status(200).send("ok");
+});
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: "*" } });
+const io = new Server(server, { cors: { origin: CLIENT_ORIGIN } });
 
 type Player = {
   slot: number;
@@ -1360,4 +1367,7 @@ io.emit("state", {
 });
 }, 1000 / TICK);
 
-server.listen(3001, () => console.log("server on 3001"));
+const PORT = Number(process.env.PORT) || 3001;
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`server on 0.0.0.0:${PORT}`);
+});
