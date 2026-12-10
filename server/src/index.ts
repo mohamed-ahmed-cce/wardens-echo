@@ -3,7 +3,9 @@ import http from "http";
 import cors from "cors";
 import { Server } from "socket.io";
 import {
+  createFallbackDmState,
   createInitialDmState,
+  DmRequestContext,
   DmState,
   getLegalEventEffect,
   LEGAL_EVENTS_MAP,
@@ -18,6 +20,7 @@ const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
 
 type Player = {
+  slot: number;
   x: number;
   y: number;
   dx: number;
@@ -113,6 +116,15 @@ const ENEMY_MAX_HP = 30;
 const ATTACK_DAMAGE = 10;
 const ATTACK_RANGE = 90;
 const ATTACK_COOLDOWN = 0.4;
+const ATTACK_BUFFER_SEC = 0.15;
+const ATTACK_BUFFER_EXPIRE_SEC = 0.2;
+
+type BufferedAttack = {
+  angle: number;
+  timer: number;
+};
+
+const attackBuffers = new Map<Player, BufferedAttack>();
 const ENEMY_SPEED = 70;
 const ENEMY_CONTACT_DAMAGE = 10;
 const ENEMY_CONTACT_COOLDOWN = 1;
@@ -191,6 +203,19 @@ let dmState: DmState = createInitialDmState(1, {
   damageTaken: 0,
   supportKills: 0,
 });
+
+const DOOR_AI_WAIT_CAP_MS = 250;
+
+type PrefetchedDmDecision = {
+  fromRoom: RoomId;
+  nextRoom: RoomId;
+  runToken: number;
+  context: DmRequestContext;
+  promise: Promise<DmState>;
+  resolved: DmState | null;
+};
+let runToken = 0;
+let prefetchedDmDecision: PrefetchedDmDecision | null = null;
 
 const ROOMS: Record<RoomId, RoomDefinition> = {
   1: {
@@ -491,10 +516,12 @@ function buildPartySummary(): PartySummary {
 function applyRoomLoad(roomId: RoomId, repositionPlayers = true) {
   const room = ROOMS[roomId];
   currentRoom = roomId;
+  prefetchedDmDecision = null;
 
   enemies.clear();
   projectiles.clear();
   defeatedEnemies.clear();
+  attackBuffers.clear();
 
   for (const spawn of room.enemies) {
     enemies.set(spawn.id, createEnemyFromSpawn(spawn));
@@ -537,6 +564,64 @@ function loadRoom(roomId: RoomId, repositionPlayers = true) {
   }
 }
 
+function ensurePrefetchedDmDecision(nextRoomId: RoomId): PrefetchedDmDecision {
+  if (
+    prefetchedDmDecision &&
+    prefetchedDmDecision.fromRoom === currentRoom &&
+    prefetchedDmDecision.nextRoom === nextRoomId &&
+    prefetchedDmDecision.runToken === runToken
+  ) {
+    return prefetchedDmDecision;
+  }
+
+  const context: DmRequestContext = {
+    fromRoom: currentRoom,
+    nextRoom: nextRoomId,
+    activeAdaptation,
+    partySummary: buildPartySummary(),
+    allowedEventIds: Object.keys(LEGAL_EVENTS_MAP) as LegalEventId[],
+  };
+
+  const entry: PrefetchedDmDecision = {
+    fromRoom: currentRoom,
+    nextRoom: nextRoomId,
+    runToken,
+    context,
+    promise: Promise.resolve(dmState),
+    resolved: null,
+  };
+
+  entry.promise = requestDungeonMasterDecision(context).then((decision) => {
+    entry.resolved = decision;
+    return decision;
+  });
+
+  prefetchedDmDecision = entry;
+  return entry;
+}
+
+async function waitForDoorDecision(
+  entry: PrefetchedDmDecision
+): Promise<DmState | null> {
+  if (entry.resolved) {
+    return entry.resolved;
+  }
+
+  let waitTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race<DmState | null>([
+      entry.promise,
+      new Promise<null>((resolve) => {
+        waitTimer = setTimeout(() => resolve(null), DOOR_AI_WAIT_CAP_MS);
+      }),
+    ]);
+  } finally {
+    if (waitTimer !== null) {
+      clearTimeout(waitTimer);
+    }
+  }
+}
+
 async function transitionToNextRoom(nextRoomId: RoomId) {
   if (isTransitioning) return;
   isTransitioning = true;
@@ -544,17 +629,48 @@ async function transitionToNextRoom(nextRoomId: RoomId) {
   projectiles.clear();
 
   try {
-    const decision = await requestDungeonMasterDecision({
-      fromRoom: currentRoom,
-      nextRoom: nextRoomId,
-      activeAdaptation,
-      partySummary: buildPartySummary(),
-      allowedEventIds: Object.keys(LEGAL_EVENTS_MAP) as LegalEventId[],
-    });
+    const expectedRunToken = runToken;
+    const entry = ensurePrefetchedDmDecision(nextRoomId);
+    prefetchedDmDecision = null;
 
-    activeRoomEvent = decision.eventId;
-    dmState = decision;
+    const settled = await waitForDoorDecision(entry);
+    if (settled) {
+      activeRoomEvent = settled.eventId;
+      dmState = settled;
+      applyRoomLoad(nextRoomId, true);
+      return;
+    }
+
+    const immediate = createFallbackDmState(entry.context, "AI pending");
+    activeRoomEvent = immediate.eventId;
+    dmState = immediate;
     applyRoomLoad(nextRoomId, true);
+
+    void entry.promise.then((lateDecision) => {
+      if (
+        runToken !== expectedRunToken ||
+        currentRoom !== nextRoomId ||
+        runComplete
+      ) {
+        return;
+      }
+
+      if (lateDecision.source === "ai") {
+        dmState = {
+          ...dmState,
+          eventId: activeRoomEvent,
+          eventDescription: LEGAL_EVENTS_MAP[activeRoomEvent].description,
+          narration: lateDecision.narration,
+          source: "ai",
+          fallbackReason: null,
+        };
+      } else {
+        dmState = {
+          ...dmState,
+          fallbackReason: lateDecision.fallbackReason,
+        };
+      }
+    });
   } finally {
     isTransitioning = false;
   }
@@ -573,6 +689,7 @@ function applyDamageToPlayer(player: Player, amount: number) {
   if (player.hp <= 0) {
     player.hp = 0;
     player.respawnTimer = 2;
+    attackBuffers.delete(player);
     if (!runComplete) {
       partyMemory.deaths += 1;
     }
@@ -592,9 +709,12 @@ function completeRun() {
 function startNextRun() {
   if (!runComplete || isTransitioning) return;
 
+  runToken += 1;
+  prefetchedDmDecision = null;
   activeAdaptation = nextAdaptation;
   nextAdaptation = null;
   runComplete = false;
+  attackBuffers.clear();
   partyMemory = {
     meleeHits: 0,
     deaths: 0,
@@ -619,9 +739,75 @@ dmState = createInitialDmState(1, buildPartySummary());
 loadRoom(1, false);
 transitionCooldown = 0;
 
+function executePlayerAttack(player: Player, angle: number) {
+  player.attackCooldown = ATTACK_COOLDOWN;
+
+  const attackX = player.x + Math.cos(angle) * (ATTACK_RANGE / 2);
+  const attackY = player.y + Math.sin(angle) * (ATTACK_RANGE / 2);
+
+  for (const enemy of enemies.values()) {
+    const distance = Math.hypot(enemy.x - attackX, enemy.y - attackY);
+    const hitRadius = ATTACK_RANGE / 2 + (enemy.type === "warden" ? 30 : 20);
+
+    if (distance <= hitRadius) {
+      enemy.hp -= ATTACK_DAMAGE;
+      if (!runComplete) {
+        partyMemory.meleeHits += 1;
+      }
+
+      const knockbackAngle = Math.atan2(
+        enemy.y - player.y,
+        enemy.x - player.x
+      );
+      const knockbackDistance = getEnemyKnockback(enemy.type);
+
+      enemy.x += Math.cos(knockbackAngle) * knockbackDistance;
+      enemy.y += Math.sin(knockbackAngle) * knockbackDistance;
+
+      if (enemy.hp <= 0) {
+        enemies.delete(enemy.id);
+        defeatedEnemies.add(enemy.id);
+
+        if (enemy.type === "support" && !runComplete) {
+          partyMemory.supportKills += 1;
+        }
+
+        if (enemy.type === "warden") {
+          completeRun();
+        }
+      }
+    }
+  }
+}
+
+function getLowestFreePlayerSlot(): number {
+  const usedSlots = new Set<number>();
+  for (const player of players.values()) {
+    usedSlots.add(player.slot);
+  }
+  let slot = 0;
+  while (usedSlots.has(slot)) {
+    slot += 1;
+  }
+  return slot;
+}
+
+function normalizeInputDirection(
+  rawDx: number,
+  rawDy: number
+): { dx: number; dy: number } {
+  const dx = Math.sign(rawDx);
+  const dy = Math.sign(rawDy);
+  if (dx !== 0 && dy !== 0) {
+    return { dx: dx * Math.SQRT1_2, dy: dy * Math.SQRT1_2 };
+  }
+  return { dx, dy };
+}
+
 io.on("connection", (socket) => {
   const spawn = ROOMS[currentRoom].playerSpawn;
   const newPlayer: Player = {
+    slot: getLowestFreePlayerSlot(),
     x: spawn.x,
     y: spawn.y,
     dx: 0,
@@ -649,52 +835,27 @@ io.on("connection", (socket) => {
     const player = players.get(socket.id);
     if (!player) return;
 
-    player.dx = Math.sign(input.dx);
-    player.dy = Math.sign(input.dy);
+    const { dx, dy } = normalizeInputDirection(input.dx, input.dy);
+    player.dx = dx;
+    player.dy = dy;
   });
 
   socket.on("attack", (input: { angle: number }) => {
     const player = players.get(socket.id);
     if (!player || player.hp <= 0) return;
-    if (player.attackCooldown > 0) return;
+    if (!Number.isFinite(input?.angle)) return;
 
-    player.attackCooldown = ATTACK_COOLDOWN;
+    if (player.attackCooldown <= 0) {
+      attackBuffers.delete(player);
+      executePlayerAttack(player, input.angle);
+      return;
+    }
 
-    const attackX = player.x + Math.cos(input.angle) * (ATTACK_RANGE / 2);
-    const attackY = player.y + Math.sin(input.angle) * (ATTACK_RANGE / 2);
-
-    for (const enemy of enemies.values()) {
-      const distance = Math.hypot(enemy.x - attackX, enemy.y - attackY);
-      const hitRadius = ATTACK_RANGE / 2 + (enemy.type === "warden" ? 30 : 20);
-
-      if (distance <= hitRadius) {
-      enemy.hp -= ATTACK_DAMAGE;
-      if (!runComplete) {
-        partyMemory.meleeHits += 1;
-      }
-
-      const knockbackAngle = Math.atan2(
-      enemy.y - player.y,
-      enemy.x - player.x
-      );
-      const knockbackDistance = getEnemyKnockback(enemy.type);
-
-      enemy.x += Math.cos(knockbackAngle) * knockbackDistance;
-      enemy.y += Math.sin(knockbackAngle) * knockbackDistance;
-
-      if (enemy.hp <= 0) {
-          enemies.delete(enemy.id);
-          defeatedEnemies.add(enemy.id);
-
-          if (enemy.type === "support" && !runComplete) {
-            partyMemory.supportKills += 1;
-          }
-
-          if (enemy.type === "warden") {
-            completeRun();
-          }
-        }
-      }
+    if (player.attackCooldown <= ATTACK_BUFFER_SEC) {
+      attackBuffers.set(player, {
+        angle: input.angle,
+        timer: ATTACK_BUFFER_EXPIRE_SEC,
+      });
     }
   });
 
@@ -704,8 +865,7 @@ io.on("connection", (socket) => {
     if (!player || player.hp <= 0) return;
     if (player.dashCooldown > 0) return;
 
-    const dx = Math.sign(input.dx);
-    const dy = Math.sign(input.dy);
+    const { dx, dy } = normalizeInputDirection(input.dx, input.dy);
 
     if (dx === 0 && dy === 0) return;
 
@@ -721,6 +881,10 @@ io.on("connection", (socket) => {
   });
 
   socket.on("disconnect", () => {
+    const player = players.get(socket.id);
+    if (player) {
+      attackBuffers.delete(player);
+    }
     players.delete(socket.id);
   });
 });
@@ -757,11 +921,28 @@ setInterval(() => {
   }
 
     if (player.attackCooldown > 0) {
-      player.attackCooldown -= deltaTime;
+      player.attackCooldown = Math.max(0, player.attackCooldown - deltaTime);
+      if (player.attackCooldown < 1e-6) player.attackCooldown = 0;
     }
-    
+
+    const buffered = attackBuffers.get(player);
+    if (buffered) {
+      if (player.hp <= 0) {
+        attackBuffers.delete(player);
+      } else {
+        buffered.timer -= deltaTime;
+        if (player.attackCooldown <= 0 && buffered.timer >= 0) {
+          attackBuffers.delete(player);
+          executePlayerAttack(player, buffered.angle);
+        } else if (buffered.timer <= 0) {
+          attackBuffers.delete(player);
+        }
+      }
+    }
+
     if (player.dashCooldown > 0) {
-    player.dashCooldown -= deltaTime;
+      player.dashCooldown = Math.max(0, player.dashCooldown - deltaTime);
+      if (player.dashCooldown < 1e-6) player.dashCooldown = 0;
     }
 
     for (const enemy of enemies.values()) {
@@ -1142,6 +1323,10 @@ for (const enemy of enemies.values()) {
 
   if (currentRoom === "boss" && door.open && !runComplete) {
     completeRun();
+  }
+
+  if (door.open && !isTransitioning && roomDef.nextRoom !== null) {
+    void ensurePrefetchedDmDecision(roomDef.nextRoom);
   }
 
   if (

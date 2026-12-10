@@ -41,7 +41,7 @@ type AiConfig = {
   timeoutMs: number;
 };
 
-const DEFAULT_TIMEOUT_MS = 3500;
+const DEFAULT_TIMEOUT_MS = 10000;
 const LOCALHOST_URL_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i;
 
 function loadLegalEvents(): Record<LegalEventId, LegalEventDefinition> {
@@ -143,6 +143,14 @@ export function createInitialDmState(
   };
 }
 
+export function createFallbackDmState(
+  rawContext: DmRequestContext,
+  reason: string
+): DmState {
+  const context = DmRequestContextSchema.parse(rawContext);
+  return buildFallbackState(context, reason);
+}
+
 function buildFallbackState(
   context: DmRequestContext,
   reason: string
@@ -199,11 +207,14 @@ function buildPromptMessages(context: DmRequestContext) {
     .map((id) => `- "${id}": ${LEGAL_EVENTS_MAP[id].description}`)
     .join("\n");
 
+  const roomsCompleted = context.fromRoom === "boss" ? 4 : context.fromRoom;
+
   const systemPrompt = [
-    "You are the Warden, a tragic, watchful, regretful dungeon guardian.",
-    "Choose exactly one legal eventId for the next chamber and write 1 to 3 short narration sentences.",
-    "Never invent mechanics, enemies, rooms, stats, or rules.",
-    "Never use the word 'Ashen'.",
+    "You are the Warden, a calm, weary, watchful dungeon guardian.",
+    "Choose the single allowed eventId that best answers the party's observed play style for the next chamber.",
+    "Write 1 to 3 short narration sentences in the Warden's calm, weary voice that refer to at least one concrete number or observed habit from the party's context (such as meleeHits, deaths, damageTaken, supportKills, roomsCompleted, or previousRunAdaptation).",
+    "Never invent mechanics, enemies, rooms, stats, or rules. Keep narration under 320 characters total and at most 140 characters per sentence.",
+    "Never use the words 'Ashen', 'Echo Vault', or 'Emberhollow'.",
     `Allowed eventId values:\n${allowedDescriptions}`,
     'Respond ONLY with valid JSON: {"eventId":"<allowedEventId>","narration":"<1-3 short sentences>"}',
   ].join("\n\n");
@@ -211,8 +222,17 @@ function buildPromptMessages(context: DmRequestContext) {
   const userPrompt = JSON.stringify({
     fromRoom: context.fromRoom,
     nextRoom: context.nextRoom,
-    activeAdaptation: context.activeAdaptation,
-    partySummary: context.partySummary,
+    roomsCompleted,
+    previousRunAdaptation: context.activeAdaptation ?? "none",
+    partyStats: {
+      playerCount: context.partySummary.playerCount,
+      livingPlayers: context.partySummary.livingPlayers,
+      averageHpPercent: context.partySummary.averageHpPercent,
+      meleeHits: context.partySummary.meleeHits,
+      deaths: context.partySummary.deaths,
+      damageTaken: context.partySummary.damageTaken,
+      supportKills: context.partySummary.supportKills,
+    },
     allowedEventIds: context.allowedEventIds,
   });
 
@@ -256,15 +276,22 @@ export async function requestDungeonMasterDecision(
       headers.Authorization = `Bearer ${config.apiKey}`;
     }
 
+    const requestBody: Record<string, unknown> = {
+      model: config.model,
+      messages: buildPromptMessages(context),
+      temperature: 0.4,
+      max_tokens: 512,
+      response_format: { type: "json_object" },
+    };
+
+    if (/generativelanguage\.googleapis\.com|api\.openai\.com/i.test(config.apiUrl)) {
+      requestBody.reasoning_effort = "low";
+    }
+
     const response = await fetch(config.apiUrl, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        model: config.model,
-        messages: buildPromptMessages(context),
-        temperature: 0.4,
-        response_format: { type: "json_object" },
-      }),
+      body: JSON.stringify(requestBody),
       signal: controller.signal,
     });
 
